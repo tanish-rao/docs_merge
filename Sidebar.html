@@ -1,0 +1,183 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <base target="_top">
+  <style>
+    body { font-family: 'Google Sans', Arial, sans-serif; font-size: 13px; color: #202124; margin: 12px; }
+    h3 { margin: 0 0 10px; font-size: 15px; }
+    label { display: block; font-weight: 600; margin-top: 8px; font-size: 12px; color: #5f6368; }
+    select, input { width: 100%; padding: 6px; margin-top: 4px; border: 1px solid #dadce0; border-radius: 6px; box-sizing: border-box; }
+    button { cursor: pointer; border: none; border-radius: 6px; padding: 7px 12px; font-weight: 600; font-size: 12px; }
+    .btn-primary { background: #1a73e8; color: #fff; width: 100%; margin-top: 12px; }
+    .btn-primary:hover { background: #1557b0; }
+    .banner { padding: 8px 10px; border-radius: 6px; margin: 10px 0; font-size: 12px; }
+    .banner-ok { background: #e6f4ea; color: #137333; border: 1px solid #ceead6; }
+    .banner-warn { background: #fef7e0; color: #b06000; border: 1px solid #feefc3; }
+    .hunk { border: 1px solid #dadce0; border-radius: 8px; padding: 8px; margin-bottom: 10px; background: #fff; }
+    .hunk-header { font-size: 11px; font-weight: 700; text-transform: uppercase; color: #5f6368; margin-bottom: 6px; }
+    .diff-del { background: #fce8e6; color: #a50e0e; padding: 5px 7px; border-radius: 4px; margin-bottom: 4px; white-space: pre-wrap; }
+    .diff-add { background: #e6f4ea; color: #0d652d; padding: 5px 7px; border-radius: 4px; margin-bottom: 6px; white-space: pre-wrap; }
+    .actions { display: flex; gap: 6px; }
+    .btn-accept { background: #e6f4ea; color: #137333; flex: 1; }
+    .btn-reject { background: #fce8e6; color: #c5221f; flex: 1; }
+    .btn-both { background: #f1f3f4; color: #3c4043; flex: 1; }
+    .active-choice { outline: 2px solid #1a73e8; }
+    .checkbox-row { display: flex; align-items: center; gap: 6px; margin-top: 10px; font-size: 12px; }
+    .checkbox-row input { width: auto; margin: 0; }
+  </style>
+</head>
+<body>
+  <h3>📄 Git Merge for Tabs</h3>
+
+  <label>Base Tab (Current / Main)</label>
+  <select id="baseTab"></select>
+
+  <label>Incoming Tab (Latest Edits)</label>
+  <select id="incomingTab"></select>
+
+  <label>Similarity Threshold (%)</label>
+  <input type="number" id="threshold" value="35" min="0" max="100">
+
+  <button class="btn-primary" onclick="runDiff()">Compare & Propose Merge</button>
+
+  <div id="statusArea"></div>
+  <div id="hunksContainer"></div>
+
+  <div id="mergeFooter" style="display:none;">
+    <div class="checkbox-row">
+      <input type="checkbox" id="createNewTab" checked>
+      <span>Write merged result to a new tab (safe)</span>
+    </div>
+    <button class="btn-primary" onclick="commitMerge()">Commit Accepted Changes</button>
+  </div>
+
+  <script>
+    let currentHunks = [];
+    let decisions = [];
+
+    google.script.run.withSuccessHandler(populateTabs).getDocumentTabs();
+
+    function populateTabs(tabs) {
+      const baseSel = document.getElementById('baseTab');
+      const incSel = document.getElementById('incomingTab');
+      tabs.forEach((t, idx) => {
+        const opt1 = new Option(`${t.title} (${t.wordCount}w)`, t.id);
+        const opt2 = new Option(`${t.title} (${t.wordCount}w)`, t.id);
+        baseSel.add(opt1);
+        incSel.add(opt2);
+        if (idx === 1) incSel.selectedIndex = 1;
+      });
+    }
+
+    function runDiff() {
+      const baseId = document.getElementById('baseTab').value;
+      const incId = document.getElementById('incomingTab').value;
+      const thresh = Number(document.getElementById('threshold').value) / 100;
+
+      if (baseId === incId) {
+        alert('Select two different tabs to compare.');
+        return;
+      }
+
+      document.getElementById('statusArea').innerHTML = '<p>Analyzing tabs...</p>';
+      google.script.run
+        .withSuccessHandler(renderDiff)
+        .withFailureHandler(err => alert(err.message))
+        .diffTabs(baseId, incId, thresh);
+    }
+
+    function renderDiff(res) {
+      currentHunks = res.hunks;
+      decisions = res.hunks.map(h => h.type === 'equal' ? 'keep' : 'accept');
+
+      const statusDiv = document.getElementById('statusArea');
+      if (res.isSimilarEnough) {
+        statusDiv.innerHTML = `<div class="banner banner-ok"><strong>Match (${res.similarity}% similar):</strong> Essays are related. Review proposed changes below.</div>`;
+      } else {
+        statusDiv.innerHTML = `<div class="banner banner-warn"><strong>Low Similarity (${res.similarity}%):</strong> These tabs look like different essays. Merge with caution.</div>`;
+      }
+
+      const container = document.getElementById('hunksContainer');
+      container.innerHTML = '';
+      let changeCount = 0;
+
+      res.hunks.forEach((h, idx) => {
+        if (h.type === 'equal') return;
+        changeCount++;
+
+        const card = document.createElement('div');
+        card.className = 'hunk';
+        card.id = `hunk-${idx}`;
+
+        let diffHtml = `<div class="hunk-header">Change #${changeCount} (${h.type})</div>`;
+        if (h.base) diffHtml += `<div class="diff-del">− ${escapeHtml(h.base)}</div>`;
+        if (h.incoming) diffHtml += `<div class="diff-add">+ ${escapeHtml(h.incoming)}</div>`;
+
+        diffHtml += `
+          <div class="actions">
+            <button class="btn-accept active-choice" id="btn-acc-${idx}" onclick="decide(${idx}, 'accept')">Accept</button>
+            <button class="btn-reject" id="btn-rej-${idx}" onclick="decide(${idx}, 'keep')">Reject</button>
+            ${h.type === 'conflict' ? '<button class="btn-both" id="btn-both-${idx}" onclick="decide(${idx}, 'both')">Both</button>' : ''}
+          </div>
+        `;
+        card.innerHTML = diffHtml;
+        container.appendChild(card);
+      });
+
+      if (changeCount === 0) {
+        container.innerHTML = '<p>No differences found between these two tabs.</p>';
+        document.getElementById('mergeFooter').style.display = 'none';
+      } else {
+        document.getElementById('mergeFooter').style.display = 'block';
+      }
+    }
+
+    function decide(idx, choice) {
+      decisions[idx] = choice;
+      ['acc', 'rej', 'both'].forEach(k => {
+        const btn = document.getElementById(`btn-${k}-${idx}`);
+        if (btn) btn.classList.remove('active-choice');
+      });
+      const map = { accept: 'acc', keep: 'rej', both: 'both' };
+      const active = document.getElementById(`btn-${map[choice]}-${idx}`);
+      if (active) active.classList.add('active-choice');
+    }
+
+    function commitMerge() {
+      const resolved = [];
+      currentHunks.forEach((h, idx) => {
+        const choice = decisions[idx];
+        if (h.type === 'equal') {
+          resolved.push({ text: h.incoming, paraEnd: h.incomingParaEnd });
+        } else if (choice === 'accept') {
+          if (h.incoming) resolved.push({ text: h.incoming, paraEnd: h.incomingParaEnd });
+        } else if (choice === 'keep') {
+          if (h.base) resolved.push({ text: h.base, paraEnd: h.baseParaEnd });
+        } else if (choice === 'both') {
+          if (h.base) resolved.push({ text: h.base, paraEnd: h.baseParaEnd });
+          if (h.incoming) resolved.push({ text: h.incoming, paraEnd: h.incomingParaEnd });
+        }
+      });
+
+      const baseId = document.getElementById('baseTab').value;
+      const createNew = document.getElementById('createNewTab').checked;
+
+      google.script.run
+        .withSuccessHandler(msg => {
+          alert(msg);
+          google.script.run.withSuccessHandler(tabs => {
+            document.getElementById('baseTab').innerHTML = '';
+            document.getElementById('incomingTab').innerHTML = '';
+            populateTabs(tabs);
+          }).getDocumentTabs();
+        })
+        .withFailureHandler(err => alert(err.message))
+        .applyMerge(baseId, resolved, createNew);
+    }
+
+    function escapeHtml(str) {
+      return str.replace(/[&<>"']/g, m => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[m]));
+    }
+  </script>
+</body>
+</html>
